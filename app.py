@@ -30,11 +30,14 @@ from werkzeug.utils import secure_filename
 from functools import wraps
 import re
 import secrets
+import hashlib
+import hmac
 import pandas as pd
 import io
 import calendar
 import math
 import uuid
+import zipfile
 import os
 import logging
 import threading
@@ -43,6 +46,7 @@ from logging.handlers import RotatingFileHandler
 from bson.objectid import ObjectId
 from pymongo import MongoClient, UpdateOne, DeleteOne
 from dotenv import load_dotenv
+from PIL import Image, UnidentifiedImageError
 
 try:
     import dns.resolver
@@ -142,6 +146,9 @@ logs_col = db['activity_logs']
 assets_col = db['assets']
 leave_requests_col = db['leave_requests']
 generated_slips_col = db['generated_slips']
+# Password-reset OTPs live server-side only — the Flask session is a signed
+# (not encrypted) cookie, so anything stored there is readable by the client.
+password_resets_col = db['password_resets']
 
 # ─── Flask-Mail & Asynchronous Messaging Service ───────────────────────────
 mail = Mail(app)
@@ -263,6 +270,8 @@ try:
     generated_slips_col.create_index([('teacher_id', 1), ('year', 1), ('month', 1)])
     assets_col.create_index([('teacher_id', 1), ('timestamp', -1)])
     db['salary_adjustments'].create_index([('year', 1), ('month', 1), ('teacher_id', 1)])
+    password_resets_col.create_index('teacher_id')
+    password_resets_col.create_index('expires_at', expireAfterSeconds=0)
     app.logger.info('Database indexes created/verified')
 except Exception as e:
     app.logger.warning(f'Index creation warning: {e}')
@@ -338,9 +347,15 @@ def principal_required(f):
 def teacher_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if not session.get('teacher_id'):
+        teacher_id = session.get('teacher_id')
+        if not teacher_id:
             log_security_event('UNAUTH_ACCESS', 'anonymous', f'Path: {request.path}')
             flash('Please log in!')
+            return redirect(url_for('teacher_login'))
+        if not teachers_col.find_one(
+                {'teacher_id': teacher_id, 'active': True}, {'_id': 1}):
+            session.clear()
+            flash('Your teacher account is inactive or unavailable. Please contact the administrator.')
             return redirect(url_for('teacher_login'))
         return f(*args, **kwargs)
     return decorated_function
@@ -398,172 +413,113 @@ def get_working_days(year, month):
     return get_month_summary(year, month)['working_days']
 
 
-def detect_continuous_leave_periods(tid, year, month, sunday_days=None, preloaded_absents=None):
+def calculate_paid_days_total(present_days, paid_holidays, sunday_count):
+    """Manual (Slip Generator) rule: Present + Paid Holidays + Paid Sundays."""
+    return round(present_days + paid_holidays + sunday_count, 2)
+
+
+def count_approved_leave_days(leave_requests, year, month, summary):
+    """Count working days (not Sunday / govt holiday) covered by approved leave."""
+    month_start = date(year, month, 1)
+    month_end = date(year, month, calendar.monthrange(year, month)[1])
+    holiday_days = summary.get('holiday_days', set())
+    leave_dates = set()
+
+    for leave in leave_requests:
+        try:
+            leave_start = max(date.fromisoformat(leave['start_date']), month_start)
+            leave_end = min(date.fromisoformat(leave['end_date']), month_end)
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        current_day = leave_start
+        while current_day <= leave_end:
+            if current_day.weekday() != 6 and current_day.day not in holiday_days:
+                leave_dates.add(current_day)
+            current_day += timedelta(days=1)
+
+    return len(leave_dates)
+
+
+def calculate_paid_days(tid, year, month, summary, preloaded_attendance=None,
+                        preloaded_approved_leaves=None):
     """
-    Detect continuous leave periods (3+ consecutive absent days).
-    Sundays are automatically included if they fall between absent days.
-    Supports preloaded_absents for in-memory batch processing.
-    """
-    month_str = f"{year}-{month:02d}"
-    days_in_month = calendar.monthrange(year, month)[1]
+    Paid days for one teacher-month.
 
-    if sunday_days is None:
-        sunday_days = set()
-
-    if preloaded_absents is not None:
-        absent_days = sorted([int(d.split('-')[2]) for d in preloaded_absents if d.startswith(month_str)])
-    else:
-        absent_records = list(attendance_col.find({
-            'teacher_id': tid,
-            'date': {'$gte': f"{month_str}-01", '$lte': f"{month_str}-{days_in_month:02d}"},
-            'status': {'$in': ['absent', 'A']}
-        }).sort('date', 1))
-        absent_days = sorted([int(rec['date'].split('-')[2]) for rec in absent_records])
-
-    if not absent_days:
-        return []
-
-    expanded_absent = set(absent_days)
-    for day in absent_days:
-        for offset in [1, 2, 3]:
-            next_day = day + offset
-            if next_day in sunday_days and next_day <= days_in_month:
-                if any(ad > next_day and ad <= next_day + 3 for ad in absent_days):
-                    expanded_absent.add(next_day)
-
-    absent_days = sorted(list(expanded_absent))
-
-    continuous_periods = []
-    current_start = absent_days[0]
-    current_end = absent_days[0]
-
-    for i in range(1, len(absent_days)):
-        if absent_days[i] == current_end + 1:
-            current_end = absent_days[i]
-        else:
-            if current_end - current_start + 1 >= 3:
-                continuous_periods.append((current_start, current_end))
-            current_start = absent_days[i]
-            current_end = absent_days[i]
-
-    if current_end - current_start + 1 >= 3:
-        continuous_periods.append((current_start, current_end))
-
-    return continuous_periods
-
-
-def calculate_paid_days(tid, year, month, summary, preloaded_attendance=None, preloaded_adjustment=None):
-    """
-    Attendance-based paid days calculation with Continuous Leave Rule.
-    Supports preloaded_attendance and preloaded_adjustment to eliminate N+1 DB queries.
+    Rule: Paid Days = 30 - Unpaid Leave Days.
+      * Unpaid leave = working days (not Sunday, not govt holiday) the teacher
+        did not work. A, M, approved leave and unmarked days are all unpaid;
+        a half day (H) is 0.5 unpaid.
+      * Sundays and govt holidays are always paid, so a teacher with no unpaid
+        leave gets 30/30 in every month (28, 29, 30 or 31 days).
+      * Working on a Sunday/holiday does not add extra pay.
     """
     month_str = f"{year}-{month:02d}"
     salary_calc_days = summary.get('salary_calc_days', 30)
+    days_in_month = calendar.monthrange(year, month)[1]
 
-    if preloaded_attendance is not None:
-        present = 0
-        half = 0
-        medical = 0
-        absent = 0
-        absent_dates = []
-        for rec in preloaded_attendance:
-            st = rec.get('status')
-            dt = rec.get('date', '')
-            if st in ['present', 'P']:
-                present += 1
-            elif st in ['half_day', 'H']:
-                half += 1
-            elif st == 'M':
-                medical += 1
-            elif st in ['absent', 'A']:
-                absent += 1
-                if dt:
-                    absent_dates.append(dt)
-        continuous_leave_periods = detect_continuous_leave_periods(
-            tid, year, month, summary.get('sunday_days', set()), preloaded_absents=absent_dates
-        )
+    if preloaded_attendance is None:
+        records = list(attendance_col.find(
+            {'teacher_id': tid,
+             'date': {'$gte': f"{month_str}-01", '$lte': f"{month_str}-{days_in_month:02d}"}},
+            {'_id': 0, 'date': 1, 'status': 1}
+        ))
     else:
-        days_in_month = calendar.monthrange(year, month)[1]
-        date_query = {'$gte': f"{month_str}-01", '$lte': f"{month_str}-{days_in_month:02d}"}
+        records = preloaded_attendance
 
-        present = attendance_col.count_documents({
-            'teacher_id': tid, 'date': date_query,
-            'status': {'$in': ['present', 'P']}
-        })
-        half = attendance_col.count_documents({
-            'teacher_id': tid, 'date': date_query,
-            'status': {'$in': ['half_day', 'H']}
-        })
-        medical = attendance_col.count_documents({
-            'teacher_id': tid, 'date': date_query,
-            'status': 'M'
-        })
-        absent = attendance_col.count_documents({
-            'teacher_id': tid, 'date': date_query,
-            'status': {'$in': ['absent', 'A']}
-        })
-        continuous_leave_periods = detect_continuous_leave_periods(
-            tid, year, month, summary.get('sunday_days', set())
-        )
+    sunday_days = summary.get('sunday_days', set())
+    holiday_days = summary.get('holiday_days', set())
 
-    has_any_attendance = (present + half + medical) > 0
+    present = half = medical = absent = 0
+    worked_on_working_days = 0.0
+    for rec in records:
+        st = rec.get('status')
+        try:
+            day = int(str(rec.get('date', '')).split('-')[2])
+        except (ValueError, IndexError):
+            day = None
+        is_working_day = day is not None and day not in sunday_days and day not in holiday_days
 
-    if has_any_attendance:
-        sunday_days = summary.get('sunday_days', set())
-        holiday_days = summary.get('holiday_days', set())
+        if st in ('present', 'P'):
+            present += 1
+            if is_working_day:
+                worked_on_working_days += 1
+        elif st in ('half_day', 'H'):
+            half += 1
+            if is_working_day:
+                worked_on_working_days += 0.5
+        elif st == 'M':
+            medical += 1
+        elif st in ('absent', 'A'):
+            absent += 1
 
-        sundays_paid = 4
-        holidays_paid = len(holiday_days)
-        sundays_in_attendance = False
-
-        # Check for salary adjustments in database or preloaded dictionary
-        if preloaded_adjustment is not None:
-            salary_adj = preloaded_adjustment
-        elif preloaded_attendance is not None and preloaded_adjustment is None:
-            salary_adj = None
-        else:
-            salary_adj = db['salary_adjustments'].find_one({
-                'teacher_id': tid, 'year': year, 'month': month
-            })
-
-        if salary_adj:
-            sundays_paid = salary_adj.get('sundays_paid', sundays_paid)
-            sundays_in_attendance = salary_adj.get('sundays_in_attendance', False)
-        else:
-            # Apply Continuous Leave Rule
-            sundays_in_leave = 0
-            holidays_in_leave = 0
-
-            for leave_start, leave_end in continuous_leave_periods:
-                for day in range(leave_start, leave_end + 1):
-                    if day in sunday_days:
-                        sundays_in_leave += 1
-                    if day in holiday_days:
-                        holidays_in_leave += 1
-
-            sundays_paid = max(0, sundays_paid - sundays_in_leave)
-            holidays_paid = max(0, holidays_paid - holidays_in_leave)
-
-        if sundays_in_attendance:
-            paid_days = present + medical + (half * 0.5) + holidays_paid
-        else:
-            paid_days = present + medical + (half * 0.5) + sundays_paid + holidays_paid
-
-        paid_days = min(paid_days, salary_calc_days)
+    if preloaded_approved_leaves is None:
+        leave_requests = list(leave_requests_col.find({
+            'teacher_id': tid,
+            'status': 'Approved',
+            'start_date': {'$lte': f"{month_str}-{days_in_month:02d}"},
+            'end_date': {'$gte': f"{month_str}-01"}
+        }, {'_id': 0, 'start_date': 1, 'end_date': 1}))
     else:
-        sundays_paid = 0
-        holidays_paid = 0
-        paid_days = 0
+        leave_requests = preloaded_approved_leaves
+
+    working_days = summary.get(
+        'working_days', days_in_month - len(sunday_days) - len(holiday_days)
+    )
+    unpaid_days = round(max(0.0, working_days - worked_on_working_days), 2)
+    paid_days = round(max(0.0, salary_calc_days - unpaid_days), 2)
 
     return {
         'present': present,
         'half': half,
         'medical': medical,
         'absent': absent,
-        'sundays_paid': sundays_paid,
-        'holidays_paid': holidays_paid,
-        'paid_days': round(paid_days, 2),
-        'leave_taken': absent,
+        'approved_leave_days': count_approved_leave_days(leave_requests, year, month, summary),
+        'sundays_paid': len(sunday_days),
+        'holidays_paid': len(holiday_days),
+        'unpaid_days': unpaid_days,
+        'paid_days': paid_days,
+        'leave_taken': unpaid_days,
     }
 
 
@@ -654,6 +610,45 @@ def about():
 @app.route('/contact')
 def contact():
     return render_template('contact.html')
+
+
+@app.route('/__dev/reload-signature')
+@limiter.exempt
+def dev_reload_signature():
+    """Expose a file signature only to the opt-in local development server."""
+    if not app.debug or not app.config.get('DEV_LIVE_RELOAD', False):
+        abort(404)
+
+    ignored_directories = {
+        '.git', '.venv', 'venv', 'env', '__pycache__', 'flask_session',
+        'logs', 'records', 'node_modules'
+    }
+    watched_extensions = {
+        '.py', '.html', '.css', '.js', '.json', '.svg', '.png', '.jpg',
+        '.jpeg', '.webp', '.ico'
+    }
+    file_signatures = []
+
+    for current_root, directories, filenames in os.walk(app.root_path):
+        relative_root = os.path.relpath(current_root, app.root_path).replace('\\', '/')
+        if relative_root == 'static/uploads' or relative_root.startswith('static/uploads/'):
+            directories[:] = []
+            continue
+
+        directories[:] = [directory for directory in directories if directory not in ignored_directories]
+        for filename in filenames:
+            if os.path.splitext(filename)[1].lower() not in watched_extensions:
+                continue
+            full_path = os.path.join(current_root, filename)
+            try:
+                stat = os.stat(full_path)
+            except OSError:
+                continue
+            relative_path = os.path.relpath(full_path, app.root_path).replace('\\', '/')
+            file_signatures.append(f'{relative_path}:{stat.st_mtime_ns}:{stat.st_size}')
+
+    digest = hashlib.sha256('\n'.join(sorted(file_signatures)).encode('utf-8')).hexdigest()
+    return jsonify(signature=digest)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -780,7 +775,7 @@ def teacher_login():
             flash('Too many failed attempts! Please try again after 15 minutes.')
             return render_template('teacher_login.html')
 
-        teacher = teachers_col.find_one({'teacher_id': teacher_id})
+        teacher = teachers_col.find_one({'teacher_id': teacher_id, 'active': True})
 
         if teacher and PasswordManager.verify_password(password, teacher.get('password', '')):
             if PasswordManager.needs_rehash(teacher.get('password', '')):
@@ -1174,21 +1169,11 @@ def mark_attendance():
 def blank_salary_slip():
     return render_template('blank_salary_slip.html')
 
-@app.route('/admin/payroll')
-@admin_required
-def payroll():
-    month = int(safe_str(request.args.get('month', date.today().month), 2) or date.today().month)
-    year = int(safe_str(request.args.get('year', date.today().year), 4) or date.today().year)
 
-    # Bounds check
-    month = max(1, min(12, month))
-    year = max(2020, min(2100, year))
-
-    teachers = list(teachers_col.find({'active': True}))
+def build_monthly_payroll(month, year):
+    teachers = list(teachers_col.find({'active': True}).sort('_id', 1))
     summary = get_month_summary(year, month)
     working_days = summary['working_days']
-
-    # Preload month attendance and salary adjustments in 2 batch queries instead of 300+ round-trips
     days_in_month = calendar.monthrange(year, month)[1]
     month_start = f"{year}-{month:02d}-01"
     month_end = f"{year}-{month:02d}-{days_in_month:02d}"
@@ -1201,20 +1186,26 @@ def payroll():
     for rec in month_attendance:
         attendance_by_teacher.setdefault(rec.get('teacher_id'), []).append(rec)
 
-    adjustments = list(db['salary_adjustments'].find({'year': year, 'month': month}))
-    adj_by_teacher = {adj['teacher_id']: adj for adj in adjustments if 'teacher_id' in adj}
+    approved_leave_requests = list(leave_requests_col.find({
+        'status': 'Approved',
+        'start_date': {'$lte': month_end},
+        'end_date': {'$gte': month_start}
+    }, {'_id': 0, 'teacher_id': 1, 'start_date': 1, 'end_date': 1}))
+    approved_leaves_by_teacher = {}
+    for leave in approved_leave_requests:
+        approved_leaves_by_teacher.setdefault(leave.get('teacher_id'), []).append(leave)
 
     payroll_data = []
     total_payable = 0
+    salary_calc_days = summary.get('salary_calc_days', 30)
 
-    for teacher in teachers:
+    for bill_index, teacher in enumerate(teachers, start=1):
         tid = teacher['teacher_id']
         att = calculate_paid_days(
             tid, year, month, summary,
             preloaded_attendance=attendance_by_teacher.get(tid, []),
-            preloaded_adjustment=adj_by_teacher.get(tid)
+            preloaded_approved_leaves=approved_leaves_by_teacher.get(tid, [])
         )
-        salary_calc_days = summary.get('salary_calc_days', 30)
         net_salary, deduction, per_day_salary = compute_net_salary(
             teacher['basic_salary'], att, salary_calc_days
         )
@@ -1225,6 +1216,11 @@ def payroll():
             'name': teacher['name'],
             'subject': teacher.get('subject', ''),
             'basic_salary': teacher['basic_salary'],
+            'bank_name': teacher.get('bank_name', ''),
+            'bank_account': teacher.get('bank_account', ''),
+            'ifsc': teacher.get('ifsc', ''),
+            'pan_no': teacher.get('pan_no', ''),
+            'bill_no': f"GVP-{year}-{month:02d}-{bill_index:03d}",
             'days_in_month': summary['days_in_month'],
             'sundays': att['sundays_paid'],
             'holidays': att['holidays_paid'],
@@ -1233,6 +1229,8 @@ def payroll():
             'half_days': att['half'],
             'medical_leaves': att['medical'],
             'absent_days': att['absent'],
+            'approved_leave_days': att['approved_leave_days'],
+            'unpaid_days': att['unpaid_days'],
             'paid_days': att['paid_days'],
             'per_day': round(per_day_salary, 2),
             'deduction': deduction,
@@ -1240,13 +1238,221 @@ def payroll():
             'calculation_days': salary_calc_days
         })
 
+    return payroll_data, summary, working_days, round(total_payable, 2)
+
+
+@app.route('/admin/payroll')
+@admin_required
+def payroll():
+    month = int(safe_str(request.args.get('month', date.today().month), 2) or date.today().month)
+    year = int(safe_str(request.args.get('year', date.today().year), 4) or date.today().year)
+
+    # Bounds check
+    month = max(1, min(12, month))
+    year = max(2020, min(2100, year))
+
+    payroll_data, summary, working_days, total_payable = build_monthly_payroll(month, year)
+
     return render_template('payroll.html',
                          payroll=payroll_data,
                          month=month, year=year,
                          month_name=calendar.month_name[month],
                          working_days=working_days,
-                         total_payable=round(total_payable, 2),
+                         total_payable=total_payable,
                          summary=summary)
+
+
+def make_payroll_salary_slip_pdf(payroll_row, month, year):
+    from xml.sax.saxutils import escape
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(
+        output, pagesize=A4, rightMargin=16 * mm, leftMargin=16 * mm,
+        topMargin=15 * mm, bottomMargin=16 * mm,
+        title=f"Salary Slip - {payroll_row['name']} - {calendar.month_name[month]} {year}"
+    )
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name='SchoolTitle', parent=styles['Title'], fontName='Helvetica-Bold',
+        fontSize=17, leading=20, textColor=colors.HexColor('#7B1C1C'),
+        alignment=TA_CENTER, spaceAfter=2
+    ))
+    styles.add(ParagraphStyle(
+        name='SchoolSubTitle', parent=styles['Normal'], fontName='Helvetica',
+        fontSize=8, leading=11, textColor=colors.HexColor('#57534E'),
+        alignment=TA_CENTER, spaceAfter=5
+    ))
+    styles.add(ParagraphStyle(
+        name='SectionHeading', parent=styles['Heading3'], fontName='Helvetica-Bold',
+        fontSize=10, leading=13, textColor=colors.HexColor('#7B1C1C'),
+        spaceBefore=8, spaceAfter=4
+    ))
+    styles.add(ParagraphStyle(
+        name='SlipBody', parent=styles['BodyText'], fontName='Helvetica',
+        fontSize=8, leading=11, textColor=colors.HexColor('#292524')
+    ))
+    styles.add(ParagraphStyle(
+        name='SlipBodyBold', parent=styles['SlipBody'], fontName='Helvetica-Bold'
+    ))
+    styles.add(ParagraphStyle(
+        name='SlipSmall', parent=styles['SlipBody'], fontSize=7, leading=9
+    ))
+
+    def p(value, style='SlipBody'):
+        return Paragraph(escape(str(value if value not in (None, '') else '-')), styles[style])
+
+    month_name = calendar.month_name[month]
+    maroon = colors.HexColor('#7B1C1C')
+    gold = colors.HexColor('#F5D78E')
+    light = colors.HexColor('#FFF8E8')
+    gray = colors.HexColor('#E7E5E4')
+    width = A4[0] - 32 * mm
+    story = [
+        p('GAYATRI VIDYAPEETH, DAUDNAGAR', 'SchoolTitle'),
+        p('Kunti Utsav Bhawan, NH-139, Akorha, Daudnagar, Aurangabad, Bihar - 824113', 'SchoolSubTitle'),
+        p('TEACHER STAFF SALARY SLIP', 'SectionHeading'),
+    ]
+
+    bill_meta = Table([
+        [p(f"Bill No.: {payroll_row['bill_no']}", 'SlipBodyBold'),
+         p(f'Month: {month_name} {year}', 'SlipBodyBold'),
+         p(f"Date: {date.today().strftime('%d/%m/%Y')}", 'SlipBodyBold')]
+    ], colWidths=[width / 3] * 3)
+    bill_meta.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), light),
+        ('BOX', (0, 0), (-1, -1), 0.6, gold),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 7),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 7),
+        ('TOPPADDING', (0, 0), (-1, -1), 7),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 7),
+    ]))
+    story.extend([bill_meta, Spacer(1, 7)])
+
+    details = [
+        [p('Teacher Name', 'SlipBodyBold'), p(payroll_row['name']),
+         p('Faculty ID', 'SlipBodyBold'), p(payroll_row['teacher_id'])],
+        [p('Subject', 'SlipBodyBold'), p(payroll_row.get('subject')),
+         p('Bank Name', 'SlipBodyBold'), p(payroll_row.get('bank_name'))],
+        [p('Account No.', 'SlipBodyBold'), p(payroll_row.get('bank_account')),
+         p('IFSC Code', 'SlipBodyBold'), p(payroll_row.get('ifsc'))],
+        [p('PAN No.', 'SlipBodyBold'), p(payroll_row.get('pan_no')),
+         p('Days in Month', 'SlipBodyBold'), p(payroll_row['days_in_month'])],
+    ]
+    details_table = Table(details, colWidths=[width * 0.16, width * 0.34, width * 0.16, width * 0.34])
+    details_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (0, -1), light),
+        ('BACKGROUND', (2, 0), (2, -1), light),
+        ('GRID', (0, 0), (-1, -1), 0.4, gray),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+    ]))
+    story.extend([p('Staff and Bank Details', 'SectionHeading'), details_table])
+
+    money = lambda amount: f"Rs. {amount:,.2f}"
+    salary_rows = [
+        [p('Salary Calculation', 'SlipBodyBold'), p('Amount / Days', 'SlipBodyBold')],
+        [p('Basic Monthly Salary'), p(money(payroll_row['basic_salary']))],
+        [p('Calculation Rate (Basic / 30)'), p(money(payroll_row['per_day']))],
+        [p('Paid Days'), p(f"{payroll_row['paid_days']} / {payroll_row['calculation_days']}")],
+        [p('Attendance Deduction'), p(money(payroll_row['deduction']))],
+        [p('Net Payable Salary', 'SlipBodyBold'), p(money(payroll_row['net_salary']), 'SlipBodyBold')],
+    ]
+    salary_table = Table(salary_rows, colWidths=[width * 0.68, width * 0.32])
+    salary_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), maroon),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('BACKGROUND', (0, -1), (-1, -1), light),
+        ('BOX', (0, 0), (-1, -1), 0.6, maroon),
+        ('INNERGRID', (0, 1), (-1, -2), 0.35, gray),
+        ('ALIGN', (1, 0), (1, -1), 'RIGHT'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 7),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 7),
+        ('TOPPADDING', (0, 0), (-1, -1), 6),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+    ]))
+    story.extend([p('Salary Details', 'SectionHeading'), salary_table])
+
+    attendance_rows = [
+        [p('Attendance Detail', 'SlipBodyBold'), p('Days', 'SlipBodyBold'),
+         p('Leave and Holidays', 'SlipBodyBold'), p('Days', 'SlipBodyBold')],
+        [p('Present'), p(payroll_row['present_days']), p('Half Days (0.5 each)'), p(payroll_row['half_days'])],
+        [p('Medical (Unpaid)'), p(payroll_row['medical_leaves']), p('Absent'), p(payroll_row['absent_days'])],
+        [p('Paid Sundays'), p(payroll_row['sundays']), p('Government Holidays'), p(payroll_row['holidays'])],
+        [p('Approved Leave (Unpaid)'), p(payroll_row['approved_leave_days']), p('Unpaid Leave Days'), p(payroll_row['unpaid_days'])],
+        [p('Paid Days Total (30 - Unpaid)', 'SlipBodyBold'), p(payroll_row['paid_days'], 'SlipBodyBold'), p(' '), p(' ')],
+    ]
+    attendance_table = Table(attendance_rows, colWidths=[width * 0.31, width * 0.19] * 2)
+    attendance_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), maroon),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('BACKGROUND', (0, 1), (0, -1), light),
+        ('BACKGROUND', (2, 1), (2, -1), light),
+        ('GRID', (0, 0), (-1, -1), 0.4, gray),
+        ('ALIGN', (1, 1), (1, -1), 'CENTER'),
+        ('ALIGN', (3, 1), (3, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+    ]))
+    story.extend([
+        p('Attendance Summary', 'SectionHeading'), attendance_table,
+        Spacer(1, 22),
+    ])
+
+    signature_table = Table([
+        [p('Prepared By', 'SlipSmall'), p('Principal', 'SlipSmall'), p('Authorized Signatory', 'SlipSmall')],
+        [p('________________________', 'SlipSmall'), p('________________________', 'SlipSmall'), p('________________________', 'SlipSmall')],
+    ], colWidths=[width / 3] * 3)
+    signature_table.setStyle(TableStyle([
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'BOTTOM'),
+        ('TOPPADDING', (0, 0), (-1, -1), 4),
+    ]))
+    story.extend([signature_table, Spacer(1, 8), p('Computer-generated salary slip.', 'SchoolSubTitle')])
+    doc.build(story)
+    return output.getvalue()
+
+
+@app.route('/admin/payroll/download-all-slips')
+@admin_required
+def download_all_salary_slips():
+    month = int(safe_str(request.args.get('month', date.today().month), 2) or date.today().month)
+    year = int(safe_str(request.args.get('year', date.today().year), 4) or date.today().year)
+    month = max(1, min(12, month))
+    year = max(2020, min(2100, year))
+
+    payroll_data, _, _, _ = build_monthly_payroll(month, year)
+    if not payroll_data:
+        flash('No active staff salary slips are available for this month.')
+        return redirect(url_for('payroll', month=month, year=year))
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as salary_slips_zip:
+        for payroll_row in payroll_data:
+            pdf_bytes = make_payroll_salary_slip_pdf(payroll_row, month, year)
+            safe_name = secure_filename(
+                f"{payroll_row['teacher_id']}_{payroll_row['name']}_{calendar.month_name[month]}_{year}_Salary_Slip.pdf"
+            )
+            salary_slips_zip.writestr(safe_name, pdf_bytes)
+
+    archive.seek(0)
+    filename = f"Salary_Slips_{calendar.month_name[month]}_{year}.zip"
+    return send_file(
+        archive, download_name=filename, as_attachment=True, mimetype='application/zip'
+    )
 
 
 @app.route('/admin/payroll/chart')
@@ -1611,6 +1817,7 @@ def teacher_salary():
                          medical=att['medical'], absent=att['absent'],
                          sundays_paid=att['sundays_paid'],
                          holidays_paid=att['holidays_paid'],
+                         approved_leave_days=att['approved_leave_days'],
                          paid_days=att['paid_days'],
                          leave_taken=att['leave_taken'],
                          per_day=round(per_day, 2),
@@ -1645,12 +1852,6 @@ def admin_salary_slip(teacher_id):
         'teacher_id': teacher_id, 'date': {'$regex': f'^{escaped_month}'}
     })
     no_att_data = total_any == 0
-    is_current_month = (year == today.year and month == today.month)
-    if no_att_data and is_current_month and not request.args.get('force'):
-        prev_month = month - 1 if month > 1 else 12
-        prev_year = year if month > 1 else year - 1
-        return redirect(url_for('admin_salary_slip', teacher_id=teacher_id,
-                                month=prev_month, year=prev_year))
 
     att = calculate_paid_days(teacher_id, year, month, summary)
     salary_calc_days = summary.get('salary_calc_days', 30)
@@ -1676,6 +1877,7 @@ def admin_salary_slip(teacher_id):
                          medical=att['medical'], absent=att['absent'],
                          sundays_paid=att['sundays_paid'],
                          holidays_paid=att['holidays_paid'],
+                         approved_leave_days=att['approved_leave_days'],
                          paid_days=att['paid_days'],
                          leave_taken=att['leave_taken'],
                          per_day=round(per_day, 2),
@@ -1706,6 +1908,14 @@ def teacher_leave():
         valid_e, _ = SecurityValidator.validate_date(end_date)
         if not valid_s or not valid_e:
             flash('⚠️ Invalid dates!')
+            return redirect(url_for('teacher_leave'))
+
+        today_str = date.today().strftime('%Y-%m-%d')
+        if start_date < today_str:
+            flash('Leave applications must start today or later.')
+            return redirect(url_for('teacher_leave'))
+        if start_date > end_date:
+            flash('End date must be on or after the start date.')
             return redirect(url_for('teacher_leave'))
 
         if not reason:
@@ -1805,6 +2015,23 @@ def teacher_profile():
         # Use secure file validation with random filename
         valid, result = SecurityValidator.validate_file_upload(file, ALLOWED_EXTENSIONS)
         if valid:
+            extension = result.rsplit('.', 1)[-1].lower()
+            expected_format = {
+                'jpg': 'JPEG', 'jpeg': 'JPEG', 'png': 'PNG',
+                'gif': 'GIF', 'webp': 'WEBP'
+            }.get(extension)
+            try:
+                file.stream.seek(0)
+                with Image.open(file.stream) as photo:
+                    if not expected_format or photo.format != expected_format:
+                        raise ValueError('Image format does not match the file extension.')
+                    photo.verify()
+                file.stream.seek(0)
+            except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+                valid = False
+                result = 'Please upload a valid JPG, PNG, GIF, or WEBP image.'
+
+        if valid:
             file.save(os.path.join(UPLOAD_FOLDER, result))
             teachers_col.update_one(
                 {'teacher_id': tid}, {'$set': {'photo': result}}
@@ -1823,6 +2050,47 @@ def teacher_profile():
 # ROUTES — Password Management
 # ═══════════════════════════════════════════════════════════════════════════
 
+_LEGACY_RESET_SESSION_KEYS = (
+    'otp', 'otp_created', 'otp_attempts', 'otp_verified', 'reset_teacher_id'
+)
+
+
+def _hash_reset_otp(reset_id, otp):
+    """Keyed hash of an OTP, bound to its reset record so hashes can't be reused."""
+    return hmac.new(
+        app.config['SECRET_KEY'].encode('utf-8'),
+        f'{reset_id}:{otp}'.encode('utf-8'),
+        hashlib.sha256
+    ).hexdigest()
+
+
+def _as_utc(dt):
+    """PyMongo returns naive UTC datetimes by default; make them comparable."""
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _clear_reset_session():
+    session.pop('reset_id', None)
+    for key in _LEGACY_RESET_SESSION_KEYS:
+        session.pop(key, None)
+
+
+def _get_active_reset():
+    """Return the unexpired reset record referenced by this session, or None."""
+    reset_id = session.get('reset_id')
+    if not reset_id or not isinstance(reset_id, str):
+        return None
+    record = password_resets_col.find_one({'_id': reset_id})
+    if not record:
+        return None
+    if _as_utc(record.get('expires_at')) <= datetime.now(timezone.utc):
+        password_resets_col.delete_one({'_id': reset_id})
+        return None
+    return record
+
+
 @app.route('/teacher/forgot_password', methods=['GET', 'POST'])
 @limiter.limit("3 per minute")
 def teacher_forgot_password():
@@ -1837,19 +2105,33 @@ def teacher_forgot_password():
             return redirect(url_for('teacher_forgot_password'))
         teacher_id = result
 
-        teacher = teachers_col.find_one({'teacher_id': teacher_id, 'phone': phone})
+        teacher = teachers_col.find_one({
+            'teacher_id': teacher_id, 'phone': phone, 'active': True
+        })
 
         if teacher:
             if not teacher.get('email'):
                 flash('Your email is not registered! Please contact admin to update your email.')
                 return redirect(url_for('teacher_forgot_password'))
 
-            # Generate cryptographically secure OTP
+            # Generate cryptographically secure OTP and keep only its hash, server-side.
             otp = PasswordManager.generate_otp(6)
-            session['otp'] = otp
-            session['otp_created'] = datetime.now(timezone.utc).isoformat()
-            session['otp_attempts'] = 0
-            session['reset_teacher_id'] = teacher_id
+            reset_id = secrets.token_urlsafe(32)
+            now_utc = datetime.now(timezone.utc)
+            password_resets_col.delete_many({'teacher_id': teacher_id})
+            password_resets_col.insert_one({
+                '_id': reset_id,
+                'teacher_id': teacher_id,
+                'otp_hash': _hash_reset_otp(reset_id, otp),
+                'attempts': 0,
+                'verified': False,
+                'created_at': now_utc,
+                'expires_at': now_utc + timedelta(
+                    minutes=app.config.get('OTP_EXPIRY_MINUTES', 10)
+                ),
+            })
+            _clear_reset_session()
+            session['reset_id'] = reset_id
 
             try:
                 msg = Message(
@@ -1878,40 +2160,47 @@ def teacher_forgot_password():
 @app.route('/teacher/verify_otp', methods=['GET', 'POST'])
 @limiter.limit("5 per minute")
 def teacher_verify_otp():
-    if not session.get('reset_teacher_id') or not session.get('otp'):
+    record = _get_active_reset()
+    if not record:
+        if session.get('reset_id'):
+            _clear_reset_session()
+            flash('OTP expired! Please request a new OTP.')
         return redirect(url_for('teacher_forgot_password'))
 
+    if record.get('verified'):
+        return redirect(url_for('teacher_reset_password'))
+
     if request.method == 'POST':
-        entered_otp = safe_str(request.form.get('otp', ''), 6)
-
-        # Check OTP expiration
-        otp_created = session.get('otp_created', '')
-        if otp_created:
-            created_time = datetime.fromisoformat(otp_created)
-            expiry = timedelta(minutes=app.config.get('OTP_EXPIRY_MINUTES', 10))
-            if datetime.now(timezone.utc) - created_time > expiry:
-                session.pop('otp', None)
-                session.pop('reset_teacher_id', None)
-                flash('OTP expired! Please request a new OTP.')
-                return redirect(url_for('teacher_forgot_password'))
-
-        # Check attempt limit
-        otp_attempts = session.get('otp_attempts', 0)
+        entered_otp = safe_str(request.form.get('otp', ''), 6).strip()
         max_attempts = app.config.get('OTP_MAX_ATTEMPTS', 3)
-        if otp_attempts >= max_attempts:
-            session.pop('otp', None)
-            session.pop('reset_teacher_id', None)
+
+        # Atomically consume one attempt before comparing, so parallel guesses
+        # can never exceed the limit.
+        record = password_resets_col.find_one_and_update(
+            {'_id': record['_id'], 'verified': False,
+             'attempts': {'$lt': max_attempts}},
+            {'$inc': {'attempts': 1}}
+        )
+        if not record:
+            password_resets_col.delete_one({'_id': session.get('reset_id')})
+            _clear_reset_session()
             flash('Too many incorrect attempts! Please request a new OTP.')
             return redirect(url_for('teacher_forgot_password'))
 
-        # Timing-safe comparison
-        import hmac
-        if hmac.compare_digest(entered_otp, session.get('otp', '')):
-            session['otp_verified'] = True
+        if hmac.compare_digest(
+                _hash_reset_otp(record['_id'], entered_otp), record['otp_hash']):
+            password_resets_col.update_one(
+                {'_id': record['_id']}, {'$set': {'verified': True}}
+            )
             flash('OTP verified! Please set your new password.')
             return redirect(url_for('teacher_reset_password'))
 
-        session['otp_attempts'] = otp_attempts + 1
+        if record['attempts'] + 1 >= max_attempts:
+            password_resets_col.delete_one({'_id': record['_id']})
+            _clear_reset_session()
+            flash('Too many incorrect attempts! Please request a new OTP.')
+            return redirect(url_for('teacher_forgot_password'))
+
         flash('Invalid OTP! Please check and try again.')
 
     return render_template('teacher_verify_otp.html')
@@ -1919,7 +2208,10 @@ def teacher_verify_otp():
 
 @app.route('/teacher/reset_password', methods=['GET', 'POST'])
 def teacher_reset_password():
-    if not session.get('reset_teacher_id') or not session.get('otp_verified'):
+    record = _get_active_reset()
+    if not record or not record.get('verified'):
+        if not record:
+            _clear_reset_session()
         return redirect(url_for('teacher_forgot_password'))
 
     if request.method == 'POST':
@@ -1936,19 +2228,28 @@ def teacher_reset_password():
             flash('Passwords do not match!')
             return render_template('teacher_reset_password.html')
 
-        teachers_col.update_one(
-            {'teacher_id': session['reset_teacher_id']},
+        # Consume the reset record atomically so it can be used exactly once.
+        consumed = password_resets_col.find_one_and_delete(
+            {'_id': record['_id'], 'verified': True}
+        )
+        _clear_reset_session()
+        if not consumed or _as_utc(consumed.get('expires_at')) <= datetime.now(timezone.utc):
+            flash('This reset link has expired. Please request a new OTP.')
+            return redirect(url_for('teacher_forgot_password'))
+
+        update_result = teachers_col.update_one(
+            {'teacher_id': consumed['teacher_id'], 'active': True},
             {'$set': {
                 'password': PasswordManager.hash_password(new_password),
                 'must_change_password': False
             }}
         )
 
-        # Clear OTP session data
-        session.pop('reset_teacher_id', None)
-        session.pop('otp', None)
-        session.pop('otp_verified', None)
-        session.pop('otp_created', None)
+        if update_result.matched_count == 0:
+            flash('This teacher account is unavailable. Please contact the administrator.')
+            return redirect(url_for('teacher_login'))
+
+        login_tracker.reset_attempts(consumed['teacher_id'])
 
         app.logger.info(f'Password reset for teacher via OTP')
         flash('Password changed successfully! You can now log in.')
@@ -2184,6 +2485,7 @@ def salary_slip_generator():
         month = int(safe_str(request.form.get('month', 1), 2) or 1)
         year = int(safe_str(request.form.get('year', 2026), 4) or 2026)
         month = max(1, min(12, month))
+        year = max(2020, min(2100, year))
 
         valid, present_days = SecurityValidator.validate_positive_float(
             request.form.get('present_days', 0), 'Present Days',
@@ -2193,16 +2495,43 @@ def salary_slip_generator():
             flash(f'⚠️ {present_days}')
             return redirect(url_for('salary_slip_generator'))
 
-        valid, absent_days = SecurityValidator.validate_positive_int(
-            request.form.get('absent_days', 0), 'Absent Days', 31
+        actual_sundays = sum(
+            1 for d in range(1, calendar.monthrange(year, month)[1] + 1)
+            if calendar.weekday(year, month, d) == 6
         )
-        valid2, paid_leave = SecurityValidator.validate_positive_int(
-            request.form.get('paid_holidays') if request.form.get('paid_holidays') is not None else request.form.get('paid_leave', 0),
-            'Paid Holidays', 31
-        )
-        valid3, sunday_count = SecurityValidator.validate_positive_int(
-            request.form.get('sunday_count', 4), 'Sunday Count', 10
-        )
+
+        def _blank_to(value, default):
+            # Blank optional fields mean the default, not an error.
+            return default if value is None or str(value).strip() == '' else value
+
+        paid_holidays_raw = request.form.get('paid_holidays')
+        if paid_holidays_raw is None:
+            paid_holidays_raw = request.form.get('paid_leave')
+
+        day_fields = [
+            # Leave (unpaid) may be a half day, e.g. 13.5 present + 0.5 leave.
+            SecurityValidator.validate_positive_float(
+                _blank_to(request.form.get('absent_days'), 0), 'Leave (Absent) Days',
+                max_val=30.0, enforce_half_day=True),
+            SecurityValidator.validate_positive_int(
+                _blank_to(paid_holidays_raw, 0), 'Paid Holidays', 30),
+            SecurityValidator.validate_positive_int(
+                _blank_to(request.form.get('sunday_count'), actual_sundays), 'Sunday Count', 5),
+        ]
+        for ok, value in day_fields:
+            if not ok:
+                flash(f'⚠️ {value}')
+                return redirect(url_for('salary_slip_generator'))
+        absent_days, paid_leave, sunday_count = (value for _, value in day_fields)
+
+        # 30-day check: Present + Sunday + Paid Holiday + Leave must equal 30.
+        total_days = round(present_days + sunday_count + paid_leave + absent_days, 2)
+        if abs(total_days - 30) > 0.001:
+            flash(
+                f'⚠️ Present ({present_days:g}) + Sunday ({sunday_count}) + Paid Holiday '
+                f'({paid_leave}) + Leave ({absent_days:g}) = {total_days:g}. It must equal 30.'
+            )
+            return redirect(url_for('salary_slip_generator'))
 
         deduction_type = safe_str(request.form.get('deduction_type', 'none'), 20).strip().lower()
         fine_raw = request.form.get('fine', '0')
@@ -2236,8 +2565,9 @@ def salary_slip_generator():
 
         basic_salary = teacher['basic_salary']
         salary_calc_days = 30  # ALWAYS 30 — fixed divisor, never changes
-        # present_days may be fractional (e.g. 23.5); round to 2dp to eliminate noise
-        paid_days = round(min(present_days + paid_leave + sunday_count, salary_calc_days), 2)
+        # Total Payable = Present + Sunday + Paid Holiday (leave is unpaid).
+        # With the 30-day check above this always equals 30 - Leave.
+        paid_days = calculate_paid_days_total(present_days, paid_leave, sunday_count)
 
         att = {
             'present': present_days,
@@ -2570,8 +2900,16 @@ if __name__ == '__main__':
         print(f"\n[INFO] Port {default_port} is busy or restricted by Windows. Auto-binding to port {target_port} instead.")
         print(f"[INFO] Server running at: http://localhost:{target_port}\n")
 
+    debug_mode = app.config.get('DEBUG', False)
+    external_dev_reloader = (
+        debug_mode
+        and app.config.get('DEV_LIVE_RELOAD', False)
+        and os.environ.get('DEV_EXTERNAL_RELOAD', '').lower() in ('1', 'true', 'yes')
+    )
     app.run(
         host=host,
         port=target_port,
-        debug=app.config.get('DEBUG', False)
+        debug=debug_mode,
+        use_reloader=debug_mode and not external_dev_reloader,
+        use_debugger=debug_mode
     )

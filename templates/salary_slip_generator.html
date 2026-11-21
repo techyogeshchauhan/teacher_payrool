@@ -235,12 +235,12 @@
                     <div>
                         <label class="form-label">
                             <i class="fas fa-times-circle" style="margin-right:4px; color:#dc2626;"></i>
-                            Absent Days <span class="required">*</span>
+                            Leave / Absent Days (Unpaid) <span class="required">*</span>
                         </label>
                         <input type="number" name="absent_days" id="absentDays"
-                               class="form-input" min="0" max="31" value="0" required
+                               class="form-input" min="0" max="30" step="0.5" value="0" required
                                oninput="updateSummary()">
-                        <p class="hint-text">Unsanctioned absent days (subject to deduction)</p>
+                        <p class="hint-text">All leave is unpaid (approved, medical or absent). Half days allowed.</p>
                     </div>
 
                     <!-- Row 4: Paid Leave & Sunday -->
@@ -262,7 +262,7 @@
                         <input type="number" name="sunday_count" id="sundayCount"
                                class="form-input" min="0" max="5" value="4"
                                oninput="updateSummary()">
-                        <p class="hint-text">Default: 4 paid rest days per month</p>
+                        <p class="hint-text">Auto-filled with the actual Sundays in the selected month</p>
                     </div>
 
                     <!-- Row 5: Deduction Type Dropdown -->
@@ -425,7 +425,7 @@ function handleDeductionTypeChange() {
 
 function updateSummary() {
     const present = parseFloat(document.getElementById('presentDays').value) || 0;
-    const absent  = parseInt(document.getElementById('absentDays').value) || 0;
+    const absent  = parseFloat(document.getElementById('absentDays').value) || 0;
     const leave   = parseInt(document.getElementById('paidLeave').value) || 0;
     const sunday  = parseInt(document.getElementById('sundayCount').value) || 0;
 
@@ -517,9 +517,9 @@ function updateSummary() {
         }
     }
 
-    if (!hasError && total > 31) {
+    if (!hasError && Math.abs(total - 30) > 0.001) {
         hasError = true;
-        errorMsg = 'Total days (Present + Absent + Leave + Sunday) cannot exceed 31!';
+        errorMsg = 'Present + Sunday + Paid Holiday + Leave = ' + (Math.round(total * 100) / 100) + '. It must equal 30.';
     }
 
     if (hasError) {
@@ -538,8 +538,24 @@ function updateSummary() {
     }
 }
 
+function fillActualSundays() {
+    const month = parseInt(document.getElementById('monthSelect').value, 10);
+    const year = parseInt(document.getElementById('yearSelect').value, 10);
+    if (!month || !year) return;
+    const daysInMonth = new Date(year, month, 0).getDate();
+    let sundays = 0;
+    for (let d = 1; d <= daysInMonth; d++) {
+        if (new Date(year, month - 1, d).getDay() === 0) sundays++;
+    }
+    document.getElementById('sundayCount').value = sundays;
+    updateSummary();
+}
+
 document.getElementById('teacherSelect').addEventListener('change', updateSummary);
+document.getElementById('monthSelect').addEventListener('change', fillActualSundays);
+document.getElementById('yearSelect').addEventListener('change', fillActualSundays);
 document.addEventListener('DOMContentLoaded', function() {
+    fillActualSundays();
     handleDeductionTypeChange();
 });
 </script>
