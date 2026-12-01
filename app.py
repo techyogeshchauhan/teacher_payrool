@@ -31,7 +31,10 @@ from functools import wraps
 import re
 import secrets
 import hashlib
+<<<<<<< HEAD
 import hmac
+=======
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
 import pandas as pd
 import io
 import calendar
@@ -413,6 +416,7 @@ def get_working_days(year, month):
     return get_month_summary(year, month)['working_days']
 
 
+<<<<<<< HEAD
 def calculate_paid_days_total(present_days, paid_holidays, sunday_count):
     """Manual (Slip Generator) rule: Present + Paid Holidays + Paid Sundays."""
     return round(present_days + paid_holidays + sunday_count, 2)
@@ -424,6 +428,23 @@ def count_approved_leave_days(leave_requests, year, month, summary):
     month_end = date(year, month, calendar.monthrange(year, month)[1])
     holiday_days = summary.get('holiday_days', set())
     leave_dates = set()
+=======
+def calculate_paid_days_total(present_days, half_days, medical_days, paid_leave_days,
+                              sunday_count, salary_calc_days):
+    """Apply the salary-slip-generator rule to attendance-derived day totals."""
+    eligible_days = (
+        present_days + (half_days * 0.5) + medical_days + paid_leave_days + sunday_count
+    )
+    return round(min(eligible_days, salary_calc_days), 2)
+
+
+def count_approved_paid_leave_days(leave_requests, year, month, summary, attendance_dates):
+    """Count approved weekdays not already represented by attendance or a holiday."""
+    month_start = date(year, month, 1)
+    month_end = date(year, month, calendar.monthrange(year, month)[1])
+    holiday_days = summary.get('holiday_days', set())
+    paid_dates = set()
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
 
     for leave in leave_requests:
         try:
@@ -434,6 +455,7 @@ def count_approved_leave_days(leave_requests, year, month, summary):
 
         current_day = leave_start
         while current_day <= leave_end:
+<<<<<<< HEAD
             if current_day.weekday() != 6 and current_day.day not in holiday_days:
                 leave_dates.add(current_day)
             current_day += timedelta(days=1)
@@ -493,6 +515,63 @@ def calculate_paid_days(tid, year, month, summary, preloaded_attendance=None,
         elif st in ('absent', 'A'):
             absent += 1
 
+=======
+            date_str = current_day.isoformat()
+            if (current_day.weekday() != 6
+                    and current_day.day not in holiday_days
+                    and date_str not in attendance_dates):
+                paid_dates.add(date_str)
+            current_day += timedelta(days=1)
+
+    return len(paid_dates)
+
+
+def calculate_paid_days(tid, year, month, summary, preloaded_attendance=None,
+                        preloaded_adjustment=None, preloaded_approved_leaves=None):
+    """Calculate paid days using the same rule as the salary slip generator."""
+    month_str = f"{year}-{month:02d}"
+    salary_calc_days = summary.get('salary_calc_days', 30)
+    days_in_month = calendar.monthrange(year, month)[1]
+    date_query = {'$gte': f"{month_str}-01", '$lte': f"{month_str}-{days_in_month:02d}"}
+
+    if preloaded_attendance is not None:
+        present = 0
+        half = 0
+        medical = 0
+        absent = 0
+        attendance_dates = set()
+        for rec in preloaded_attendance:
+            st = rec.get('status')
+            dt = rec.get('date', '')
+            if st in ['present', 'P']:
+                present += 1
+                if dt:
+                    attendance_dates.add(dt)
+            elif st in ['half_day', 'H']:
+                half += 1
+                if dt:
+                    attendance_dates.add(dt)
+            elif st == 'M':
+                medical += 1
+                if dt:
+                    attendance_dates.add(dt)
+            elif st in ['absent', 'A']:
+                absent += 1
+    else:
+        records = list(attendance_col.find(
+            {'teacher_id': tid, 'date': date_query},
+            {'_id': 0, 'date': 1, 'status': 1}
+        ))
+        present = sum(1 for rec in records if rec.get('status') in ['present', 'P'])
+        half = sum(1 for rec in records if rec.get('status') in ['half_day', 'H'])
+        medical = sum(1 for rec in records if rec.get('status') == 'M')
+        absent = sum(1 for rec in records if rec.get('status') in ['absent', 'A'])
+        attendance_dates = {
+            rec.get('date') for rec in records
+            if rec.get('date') and rec.get('status') in ['present', 'P', 'half_day', 'H', 'M']
+        }
+
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
     if preloaded_approved_leaves is None:
         leave_requests = list(leave_requests_col.find({
             'teacher_id': tid,
@@ -503,23 +582,60 @@ def calculate_paid_days(tid, year, month, summary, preloaded_attendance=None,
     else:
         leave_requests = preloaded_approved_leaves
 
+<<<<<<< HEAD
     working_days = summary.get(
         'working_days', days_in_month - len(sunday_days) - len(holiday_days)
     )
     unpaid_days = round(max(0.0, working_days - worked_on_working_days), 2)
     paid_days = round(max(0.0, salary_calc_days - unpaid_days), 2)
+=======
+    approved_leave_days = count_approved_paid_leave_days(
+        leave_requests, year, month, summary, attendance_dates
+    )
+    holidays_paid = len(summary.get('holiday_days', set()))
+    sundays_paid = 4
+    sundays_in_attendance = False
+
+    # Preserve explicit payroll overrides while using the shared day-total formula.
+    if preloaded_adjustment is not None:
+        salary_adj = preloaded_adjustment
+    elif preloaded_attendance is not None:
+        salary_adj = None
+    else:
+        salary_adj = db['salary_adjustments'].find_one({
+            'teacher_id': tid, 'year': year, 'month': month
+        })
+
+    if salary_adj:
+        sundays_paid = salary_adj.get('sundays_paid', sundays_paid)
+        sundays_in_attendance = salary_adj.get('sundays_in_attendance', False)
+
+    paid_leave_days = approved_leave_days + holidays_paid
+    sunday_days_for_pay = 0 if sundays_in_attendance else sundays_paid
+    paid_days = calculate_paid_days_total(
+        present, half, medical, paid_leave_days, sunday_days_for_pay, salary_calc_days
+    )
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
 
     return {
         'present': present,
         'half': half,
         'medical': medical,
         'absent': absent,
+<<<<<<< HEAD
         'approved_leave_days': count_approved_leave_days(leave_requests, year, month, summary),
         'sundays_paid': len(sunday_days),
         'holidays_paid': len(holiday_days),
         'unpaid_days': unpaid_days,
         'paid_days': paid_days,
         'leave_taken': unpaid_days,
+=======
+        'approved_leave_days': approved_leave_days,
+        'sundays_paid': sundays_paid,
+        'holidays_paid': holidays_paid,
+        'paid_days': paid_days,
+        'leave_taken': absent,
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
     }
 
 
@@ -1195,6 +1311,15 @@ def build_monthly_payroll(month, year):
     for leave in approved_leave_requests:
         approved_leaves_by_teacher.setdefault(leave.get('teacher_id'), []).append(leave)
 
+    approved_leave_requests = list(leave_requests_col.find({
+        'status': 'Approved',
+        'start_date': {'$lte': month_end},
+        'end_date': {'$gte': month_start}
+    }, {'_id': 0, 'teacher_id': 1, 'start_date': 1, 'end_date': 1}))
+    approved_leaves_by_teacher = {}
+    for leave in approved_leave_requests:
+        approved_leaves_by_teacher.setdefault(leave.get('teacher_id'), []).append(leave)
+
     payroll_data = []
     total_payable = 0
     salary_calc_days = summary.get('salary_calc_days', 30)
@@ -1204,6 +1329,10 @@ def build_monthly_payroll(month, year):
         att = calculate_paid_days(
             tid, year, month, summary,
             preloaded_attendance=attendance_by_teacher.get(tid, []),
+<<<<<<< HEAD
+=======
+            preloaded_adjustment=adj_by_teacher.get(tid),
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
             preloaded_approved_leaves=approved_leaves_by_teacher.get(tid, [])
         )
         net_salary, deduction, per_day_salary = compute_net_salary(
@@ -1230,7 +1359,10 @@ def build_monthly_payroll(month, year):
             'medical_leaves': att['medical'],
             'absent_days': att['absent'],
             'approved_leave_days': att['approved_leave_days'],
+<<<<<<< HEAD
             'unpaid_days': att['unpaid_days'],
+=======
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
             'paid_days': att['paid_days'],
             'per_day': round(per_day_salary, 2),
             'deduction': deduction,
@@ -1387,10 +1519,16 @@ def make_payroll_salary_slip_pdf(payroll_row, month, year):
         [p('Attendance Detail', 'SlipBodyBold'), p('Days', 'SlipBodyBold'),
          p('Leave and Holidays', 'SlipBodyBold'), p('Days', 'SlipBodyBold')],
         [p('Present'), p(payroll_row['present_days']), p('Half Days (0.5 each)'), p(payroll_row['half_days'])],
+<<<<<<< HEAD
         [p('Medical (Unpaid)'), p(payroll_row['medical_leaves']), p('Absent'), p(payroll_row['absent_days'])],
         [p('Paid Sundays'), p(payroll_row['sundays']), p('Government Holidays'), p(payroll_row['holidays'])],
         [p('Approved Leave (Unpaid)'), p(payroll_row['approved_leave_days']), p('Unpaid Leave Days'), p(payroll_row['unpaid_days'])],
         [p('Paid Days Total (30 - Unpaid)', 'SlipBodyBold'), p(payroll_row['paid_days'], 'SlipBodyBold'), p(' '), p(' ')],
+=======
+        [p('Medical (Paid)'), p(payroll_row['medical_leaves']), p('Absent'), p(payroll_row['absent_days'])],
+        [p('Paid Sundays'), p(payroll_row['sundays']), p('Government Holidays'), p(payroll_row['holidays'])],
+        [p('Approved Leave'), p(payroll_row['approved_leave_days']), p('Paid Days Total'), p(payroll_row['paid_days'], 'SlipBodyBold')],
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
     ]
     attendance_table = Table(attendance_rows, colWidths=[width * 0.31, width * 0.19] * 2)
     attendance_table.setStyle(TableStyle([
@@ -2228,6 +2366,7 @@ def teacher_reset_password():
             flash('Passwords do not match!')
             return render_template('teacher_reset_password.html')
 
+<<<<<<< HEAD
         # Consume the reset record atomically so it can be used exactly once.
         consumed = password_resets_col.find_one_and_delete(
             {'_id': record['_id'], 'verified': True}
@@ -2239,6 +2378,10 @@ def teacher_reset_password():
 
         update_result = teachers_col.update_one(
             {'teacher_id': consumed['teacher_id'], 'active': True},
+=======
+        update_result = teachers_col.update_one(
+            {'teacher_id': session['reset_teacher_id'], 'active': True},
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
             {'$set': {
                 'password': PasswordManager.hash_password(new_password),
                 'must_change_password': False
@@ -2246,10 +2389,26 @@ def teacher_reset_password():
         )
 
         if update_result.matched_count == 0:
+<<<<<<< HEAD
             flash('This teacher account is unavailable. Please contact the administrator.')
             return redirect(url_for('teacher_login'))
 
         login_tracker.reset_attempts(consumed['teacher_id'])
+=======
+            session.pop('reset_teacher_id', None)
+            session.pop('otp', None)
+            session.pop('otp_verified', None)
+            session.pop('otp_created', None)
+            session.pop('otp_attempts', None)
+            flash('This teacher account is unavailable. Please contact the administrator.')
+            return redirect(url_for('teacher_login'))
+
+        # Clear OTP session data
+        session.pop('reset_teacher_id', None)
+        session.pop('otp', None)
+        session.pop('otp_verified', None)
+        session.pop('otp_created', None)
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
 
         app.logger.info(f'Password reset for teacher via OTP')
         flash('Password changed successfully! You can now log in.')
@@ -2565,9 +2724,16 @@ def salary_slip_generator():
 
         basic_salary = teacher['basic_salary']
         salary_calc_days = 30  # ALWAYS 30 — fixed divisor, never changes
+<<<<<<< HEAD
         # Total Payable = Present + Sunday + Paid Holiday (leave is unpaid).
         # With the 30-day check above this always equals 30 - Leave.
         paid_days = calculate_paid_days_total(present_days, paid_leave, sunday_count)
+=======
+        # present_days may be fractional (e.g. 23.5); round to 2dp to eliminate noise
+        paid_days = calculate_paid_days_total(
+            present_days, 0, 0, paid_leave, sunday_count, salary_calc_days
+        )
+>>>>>>> ae20a1c3e32b404b91314c29b56fd025a2e961bc
 
         att = {
             'present': present_days,
