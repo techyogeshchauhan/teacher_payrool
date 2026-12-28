@@ -170,7 +170,7 @@ def send_async_email(app_instance, message):
             except Exception as e:
                 app.logger.error(f"Async email failed for {msg.recipients}: {e}")
 
-    thread = threading.Thread(target=_send, args=(app_instance._get_current_object(), message))
+    thread = threading.Thread(target=_send, args=(app_instance, message))
     thread.daemon = True
     thread.start()
 
