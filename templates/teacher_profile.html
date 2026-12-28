@@ -39,7 +39,7 @@
                 <!-- Current Photo with Gold Ring -->
                 <div class="relative shrink-0">
                     {% if teacher.photo %}
-                    <img src="{{ url_for('static', filename='uploads/' + teacher.photo) }}"
+                    <img src="{{ url_for('teacher_photo', filename=teacher.photo) }}"
                          id="preview"
                          class="w-32 h-32 rounded-full object-cover border-4 border-amber-400 shadow-xl ring-4 ring-amber-100">
                     {% else %}

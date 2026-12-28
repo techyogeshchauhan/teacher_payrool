@@ -60,7 +60,10 @@ class SecurityMiddleware:
         response.headers.pop('X-Powered-By', None)
 
         # ── Cache control for authenticated pages & static assets ────
-        if _is_authenticated_route():
+        if request.path.startswith('/teacher-photo/') and response.status_code in (200, 304):
+            # Filenames change on every upload, so the user's own browser may cache
+            response.headers['Cache-Control'] = 'private, max-age=3600'
+        elif _is_authenticated_route():
             response.headers['Cache-Control'] = (
                 'no-store, no-cache, must-revalidate, '
                 'post-check=0, pre-check=0, max-age=0'
