@@ -19,7 +19,7 @@ Security features:
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
-    session, jsonify, flash, send_file, abort
+    session, jsonify, flash, send_file, send_from_directory, abort
 )
 from flask_mail import Mail, Message
 from flask_limiter import Limiter
@@ -43,6 +43,7 @@ import logging
 import threading
 from logging.handlers import RotatingFileHandler
 
+from bson.binary import Binary
 from bson.objectid import ObjectId
 from pymongo import MongoClient, UpdateOne, DeleteOne
 from dotenv import load_dotenv
@@ -149,6 +150,9 @@ generated_slips_col = db['generated_slips']
 # Password-reset OTPs live server-side only — the Flask session is a signed
 # (not encrypted) cookie, so anything stored there is readable by the client.
 password_resets_col = db['password_resets']
+# Teacher photos live in MongoDB because the server disk is wiped on every
+# restart/deploy. _id is the random filename stored in teachers.photo.
+teacher_photos_col = db['teacher_photos']
 
 # ─── Flask-Mail & Asynchronous Messaging Service ───────────────────────────
 mail = Mail(app)
@@ -271,6 +275,7 @@ try:
     assets_col.create_index([('teacher_id', 1), ('timestamp', -1)])
     db['salary_adjustments'].create_index([('year', 1), ('month', 1), ('teacher_id', 1)])
     password_resets_col.create_index('teacher_id')
+    teacher_photos_col.create_index('teacher_id')
     password_resets_col.create_index('expires_at', expireAfterSeconds=0)
     app.logger.info('Database indexes created/verified')
 except Exception as e:
@@ -1993,6 +1998,24 @@ def teacher_attendance_report():
                          p_count=p, h_count=h, m_count=m, a_count=a)
 
 
+@app.route('/teacher-photo/<filename>')
+@limiter.exempt  # the attendance page loads one photo per teacher
+def teacher_photo(filename):
+    """Serve a teacher photo to admin/principal, or to the teacher it belongs to."""
+    if not session.get('admin') and not session.get('principal'):
+        teacher_id = session.get('teacher_id')
+        if not teacher_id or not teachers_col.find_one(
+                {'teacher_id': teacher_id, 'active': True, 'photo': filename},
+                {'_id': 1}):
+            abort(404)
+
+    photo = teacher_photos_col.find_one({'_id': filename})
+    if photo:
+        return app.response_class(photo['data'], mimetype=photo['content_type'])
+    # Older photos that are still on disk (404 if the file is gone)
+    return send_from_directory(UPLOAD_FOLDER, filename)
+
+
 @app.route('/teacher/profile', methods=['GET', 'POST'])
 @teacher_required
 def teacher_profile():
@@ -2032,9 +2055,20 @@ def teacher_profile():
                 result = 'Please upload a valid JPG, PNG, GIF, or WEBP image.'
 
         if valid:
-            file.save(os.path.join(UPLOAD_FOLDER, result))
+            # Save the new photo before pointing the teacher at it, and remove
+            # old ones last, so a failure midway never loses the current photo.
+            teacher_photos_col.insert_one({
+                '_id': result,
+                'teacher_id': tid,
+                'content_type': Image.MIME[expected_format],
+                'data': Binary(file.read()),
+                'uploaded_at': datetime.now(timezone.utc)
+            })
             teachers_col.update_one(
                 {'teacher_id': tid}, {'$set': {'photo': result}}
+            )
+            teacher_photos_col.delete_many(
+                {'teacher_id': tid, '_id': {'$ne': result}}
             )
             log_activity(tid, teacher['name'], 'PHOTO_UPLOAD', 'Updated profile photo')
             flash('✅ Profile photo updated successfully!')

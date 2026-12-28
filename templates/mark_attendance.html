@@ -83,7 +83,7 @@
             <div class="attendance-person-card">
                 <div class="attendance-person-info">
                     {% if t.photo %}
-                    <img src="{{ url_for('static', filename='uploads/' + t.photo) }}"
+                    <img src="{{ url_for('teacher_photo', filename=t.photo) }}"
                          class="attendance-person-photo" alt="">
                     {% else %}
                     <div class="attendance-person-initial gold-saffron-grad">{{ t.name[0] }}</div>

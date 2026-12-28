@@ -89,7 +89,7 @@ teacher_payrool/
 │   └── create_indexes.py   # One-time MongoDB index setup
 ├── templates/          # Jinja2 HTML pages (base.html = common layout)
 ├── static/             # Logo, school photos
-│   └── uploads/            # Teacher photos uploaded via the app
+│   └── uploads/            # Older teacher photos (new uploads are stored in MongoDB)
 ├── logs/               # App log files (auto-created, not committed)
 └── records/            # Private payroll documents (not committed)
     ├── payroll/            # Monthly payroll sheets
